@@ -1,0 +1,176 @@
+# iOS Build -> TestFlight on GitHub Actions
+#
+# 仓库可见性双模式（本 workflow 两种模式通用，无需改动）：
+#   - Public 仓：macOS runner 免费无限，tag/手动触发随便用。
+#   - Private 仓（当前态）：免费额度 = 2000 分钟/月 ÷ 10 倍 macOS 乘数 ≈ 200 macOS 分钟
+#     ≈ 12~16 次构建/月。切换方法见 AGENTS.md「私有/公开双模式」。
+# 省额度铁律（勿改回）：只在 tag (v*) 与手动触发时构建，禁止 push 自动触发。
+# Secrets（repo Settings > Secrets and variables > Actions）：
+#   ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_P8_B64   App Store Connect API key（同 Codemagic appstore_credentials 组）
+#   ASC_APP_ID                                     App Store Connect app record id（数字，可选——缺省时 bootstrap 自动创建）
+#   AI_KEY                                         AI 拆解代理 key（可选，Codemagic AI_KEY 同值）
+name: iOS Build to TestFlight (public runner)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  ios-testflight:
+    runs-on: macos-latest   # 同 macos-26 镜像族；2026-12-04 起显式标签出现 startup_failure，用别名对照
+    timeout-minutes: 150
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8_B64: ${{ secrets.ASC_KEY_P8_B64 }}
+      ASC_APP_ID: ${{ secrets.ASC_APP_ID }}
+      AI_KEY: ${{ secrets.AI_KEY }}
+      # 既有分发证书恢复（Codemagic 时代创建的那张，Apple 拒绝并发第二张同类证书）
+      CI_P12_B64: ${{ secrets.CI_P12_B64 }}
+      CI_P12_PASS: ${{ secrets.CI_P12_PASS }}
+      CI_CERT_ID: ${{ secrets.CI_CERT_ID }}
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+      IOS_APP_TARGET: BeginOne
+      IOS_WIDGET_TARGET: ExpoWidgetsTarget
+      APPLE_TEAM_TYPE: INDIVIDUAL
+      EAS_CLI_PKG: eas-cli@27.11.0
+    steps:
+      # 源码在私有仓 beginone，本仓（公开）只承载 workflow：macOS runner 免费无限
+      - uses: actions/checkout@v4
+        with:
+          repository: kevin-moving/beginone
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Restore App Store Connect API key
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/private_keys"
+          python3 - <<'PY'
+          import base64, json, os, re
+          p8 = base64.b64decode(os.environ["ASC_KEY_P8_B64"])
+          key_path = os.path.expanduser("~/private_keys/AuthKey_%s.p8" % os.environ["ASC_KEY_ID"])
+          with open(key_path, "wb") as handle:
+              handle.write(p8)
+          os.chmod(key_path, 0o600)
+          identity = json.load(open("config/app-identity.json", encoding="utf-8"))
+          team = re.match(r"group\.([A-Z0-9]{10})\.", identity["appGroup"]).group(1)
+          env = {
+              "EXPO_ASC_API_KEY_PATH": key_path,
+              "EXPO_ASC_KEY_ID": os.environ["ASC_KEY_ID"],
+              "EXPO_ASC_ISSUER_ID": os.environ["ASC_ISSUER_ID"],
+              "EXPO_APPLE_TEAM_ID": team,
+              "EXPO_APPLE_TEAM_TYPE": os.environ.get("APPLE_TEAM_TYPE", "INDIVIDUAL"),
+              "EXPO_NO_CAPABILITY_SYNC": "1",
+          }
+          with open(".ci-env.sh", "w", encoding="utf-8") as handle:
+              for key, value in env.items():
+                  handle.write("export %s='%s'\n" % (key, str(value).replace("'", "'\\''")))
+          print("[asc] wrote key (%d bytes), apple team id %s" % (len(p8), team))
+          PY
+
+      # 省额度技巧 ①：复用分发证书（build-credentials 含 cert.json/p12），
+      # 避免每次构建向 Apple 申请新证书（账户有数量上限，反复创建会被拒）
+      - name: Restore signing credentials cache
+        uses: actions/cache@v4
+        with:
+          path: build-credentials
+          key: ios-signing-v1
+
+      # 省额度技巧 ②：CocoaPods 缓存（eas build --local 每次 pod install，首跑可省 5-10 分钟）
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: pods-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: pods-${{ runner.os }}-
+
+      - name: Bootstrap signing credentials
+        run: |
+          set -euo pipefail
+          set -a; . ./.ci-env.sh; set +a
+          export PROJECT_DIR="$GITHUB_WORKSPACE"
+          python3 scripts/ci/bootstrap_signing.py
+          test -f credentials.json || { echo "[bootstrap] FATAL: credentials.json missing"; exit 42; }
+
+      - name: Build iOS (EAS local, no Expo credits)
+        run: |
+          set -uo pipefail
+          set -a; . ./.ci-env.sh; set +a
+          if [ -n "${AI_KEY:-}" ]; then export EXPO_PUBLIC_AI_KEY="$AI_KEY"; echo "[build] EXPO_PUBLIC_AI_KEY injected"; fi
+          export EXPO_PUBLIC_AI_PROXY="${EXPO_PUBLIC_AI_PROXY:-https://breakdown.ifluxly.com/breakdown}"
+          # build number 单调递增：ASC 已占用到 118，用 200+run_number 避让
+          export IOS_BUILD_NUMBER="$((200 + GITHUB_RUN_NUMBER))"
+          export EXPO_PUBLIC_GIT_COMMIT="$(git rev-parse HEAD)"
+          echo "[build] IOS_BUILD_NUMBER=$IOS_BUILD_NUMBER commit=$(git rev-parse --short=8 HEAD)"
+          # ios/ 目录存在时 EAS 忽略 app.config.ts 的 buildNumber（日志原文：ios directory was detected），
+          # 会沿用原生 Info.plist 里写死的 33 → ASC 判「build number already used」。构建前直接改 plist。
+          for PLIST in ios/BeginOne/Info.plist ios/ExpoWidgetsTarget/Info.plist; do
+            [ -f "$PLIST" ] || continue
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $IOS_BUILD_NUMBER" "$PLIST" 2>/dev/null \
+              || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $IOS_BUILD_NUMBER" "$PLIST"
+            echo "[build] $PLIST CFBundleVersion=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+          done
+          rc_eas=0
+          npx --yes "$EAS_CLI_PKG" build --platform ios --profile production --local \
+            --non-interactive --output ./build/app.ipa > eas-build-log.txt 2>&1 || rc_eas=$?
+          tail -30 eas-build-log.txt
+          exit "$rc_eas"
+
+      - name: Submit to TestFlight (eas submit, altool fallback)
+        run: |
+          set -uo pipefail
+          set -a; . ./.ci-env.sh; set +a
+          python3 scripts/ci/patch_eas_submit.py
+          # 硬超时保护：eas submit 卡死时 25 分钟强杀，降级 altool（历史上传挂起 >=80 分钟的根因）
+          npx --yes "$EAS_CLI_PKG" submit --platform ios --path ./build/app.ipa --non-interactive \
+            > submit-log.txt 2>&1 &
+          SUB_PID=$!
+          ( sleep 1500 && kill -9 "$SUB_PID" 2>/dev/null ) &
+          WATCH=$!
+          wait "$SUB_PID"; rc_sub=$?
+          kill "$WATCH" 2>/dev/null || true
+          cat submit-log.txt
+          if [ "$rc_sub" -ne 0 ]; then
+            echo "[submit] eas submit failed rc=$rc_sub; falling back to altool"
+            mkdir -p "$HOME/private_keys"
+            cp "$EXPO_ASC_API_KEY_PATH" "$HOME/private_keys/AuthKey_$EXPO_ASC_KEY_ID.p8"
+            xcrun altool --upload-app --type ios --file ./build/app.ipa \
+              --apiKey "$EXPO_ASC_KEY_ID" --apiIssuer "$EXPO_ASC_ISSUER_ID" > altool-log.txt 2>&1 || rc_sub=$?
+            tail -40 altool-log.txt
+          fi
+          exit "$rc_sub"
+
+      # 盯 Apple 处理结果：VALID = TestFlight 可见；FAILED/INVALID = Apple 拒绝（见 ASC 邮件）
+      - name: Watch Apple processing until TestFlight-visible
+        if: success()
+        run: |
+          set -euo pipefail
+          set -a; . ./.ci-env.sh; set +a
+          python3 scripts/ci/watch_asc_build.py
+
+      - name: Upload CI logs (diagnostics)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            eas-build-log.txt
+            submit-log.txt
+            altool-log.txt
+            .ci-env.sh
