@@ -122,15 +122,24 @@ jobs:
           npx expo prebuild -p ios --clean --no-install > prebuild-log.txt 2>&1 || { tail -60 prebuild-log.txt; exit 1; }
           tail -6 prebuild-log.txt
 
-          VERSION=$(node -p "require('./package.json').version" 2>/dev/null || echo "1.15.0")
+          # prebuild 已按 app.config.ts 写对 marketing version，这里只改 build 号。
+          # 早先按 package.json（1.0.1）覆盖 CFBundleShortVersionString，把 1.15.0 打成了 1.0.1。
           [ -d "ios/$IOS_APP_TARGET" ] || { echo "[build] FATAL: ios/$IOS_APP_TARGET missing"; ls ios || true; exit 1; }
           for PLIST in "ios/$IOS_APP_TARGET/Info.plist" ios/ExpoWidgetsTarget/Info.plist; do
             [ -f "$PLIST" ] || continue
             /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $IOS_BUILD_NUMBER" "$PLIST" 2>/dev/null \
               || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $IOS_BUILD_NUMBER" "$PLIST"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST" 2>/dev/null || true
-            echo "[build] $PLIST -> $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+            echo "[build] $PLIST -> $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST"))"
           done
+          MARKETING=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "ios/$IOS_APP_TARGET/Info.plist")
+          BUILDNO=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "ios/$IOS_APP_TARGET/Info.plist")
+          echo "[build] marketing=$MARKETING build=$BUILDNO"
+          # fail-closed：marketing version 必须与 app.config.ts 一致（1.x），build 号必须是我们设的
+          case "$MARKETING" in
+            1.*) : ;;
+            *) echo "[build] FATAL: marketing version $MARKETING looks wrong (expected 1.x from app.config.ts)"; exit 1 ;;
+          esac
+          [ "$BUILDNO" = "$IOS_BUILD_NUMBER" ] || { echo "[build] FATAL: build number $BUILDNO != $IOS_BUILD_NUMBER"; exit 1; }
 
           ( cd ios && pod install ) > pod-log.txt 2>&1 || { tail -60 pod-log.txt; exit 1; }
           tail -4 pod-log.txt
