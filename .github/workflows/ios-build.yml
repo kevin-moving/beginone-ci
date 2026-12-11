@@ -193,13 +193,17 @@ jobs:
 
       - name: Upload to TestFlight (altool + ASC API key)
         run: |
-          set -euo pipefail
+          set -uo pipefail
           set -a; . ./.ci-env.sh; set +a
-          mkdir -p "$HOME/private_keys"
-          cp "$EXPO_ASC_API_KEY_PATH" "$HOME/private_keys/AuthKey_$EXPO_ASC_KEY_ID.p8"
+          # step 5 已把私钥写到 ~/private_keys/AuthKey_<id>.p8，altool 默认就在这里找；
+          # 早先多写了一次 cp（源==目标）直接把这一步打成失败。
+          ls -la "$EXPO_ASC_API_KEY_PATH" build/app.ipa
+          rc_up=0
           xcrun altool --upload-app --type ios --file build/app.ipa \
-            --apiKey "$EXPO_ASC_KEY_ID" --apiIssuer "$EXPO_ASC_ISSUER_ID" > altool-log.txt 2>&1
-          tail -30 altool-log.txt
+            --apiKey "$EXPO_ASC_KEY_ID" --apiIssuer "$EXPO_ASC_ISSUER_ID" \
+            --verbose > altool-log.txt 2>&1 || rc_up=$?
+          tail -40 altool-log.txt
+          exit "$rc_up"
 
       # 盯 Apple 处理结果：VALID = TestFlight 可见；FAILED/INVALID = Apple 拒绝（见 ASC 邮件）
       - name: Watch Apple processing until TestFlight-visible
@@ -221,3 +225,4 @@ jobs:
             archive-log.txt
             export-log.txt
             altool-log.txt
+            build/app.ipa
