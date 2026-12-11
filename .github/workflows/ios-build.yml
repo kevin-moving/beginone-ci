@@ -9,7 +9,7 @@
 #   ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_P8_B64   App Store Connect API key（同 Codemagic appstore_credentials 组）
 #   ASC_APP_ID                                     App Store Connect app record id（数字，可选——缺省时 bootstrap 自动创建）
 #   AI_KEY                                         AI 拆解代理 key（可选，Codemagic AI_KEY 同值）
-name: iOS Build to TestFlight (public runner)
+name: iOS Build to TestFlight
 
 on:
   workflow_dispatch:
@@ -41,7 +41,7 @@ jobs:
       APPLE_TEAM_TYPE: INDIVIDUAL
       EAS_CLI_PKG: eas-cli@27.11.0
     steps:
-      # 源码在私有仓 beginone，本仓（公开）只承载 workflow：macOS runner 免费无限
+      # 源码在私有仓 beginone，本仓（公开）只承载 workflow：公开仓 macOS runner 免费
       - uses: actions/checkout@v4
         with:
           repository: kevin-moving/beginone
@@ -107,53 +107,86 @@ jobs:
           python3 scripts/ci/bootstrap_signing.py
           test -f credentials.json || { echo "[bootstrap] FATAL: credentials.json missing"; exit 42; }
 
-      - name: Build iOS (EAS local, no Expo credits)
+      - name: Build iOS (prebuild + xcodebuild, no Expo account)
         run: |
-          set -uo pipefail
+          set -euo pipefail
           set -a; . ./.ci-env.sh; set +a
-          if [ -n "${AI_KEY:-}" ]; then export EXPO_PUBLIC_AI_KEY="$AI_KEY"; echo "[build] EXPO_PUBLIC_AI_KEY injected"; fi
-          export EXPO_PUBLIC_AI_PROXY="${EXPO_PUBLIC_AI_PROXY:-https://breakdown.ifluxly.com/breakdown}"
-          # build number 单调递增：ASC 已占用到 118，用 200+run_number 避让
           export IOS_BUILD_NUMBER="$((200 + GITHUB_RUN_NUMBER))"
           export EXPO_PUBLIC_GIT_COMMIT="$(git rev-parse HEAD)"
-          echo "[build] IOS_BUILD_NUMBER=$IOS_BUILD_NUMBER commit=$(git rev-parse --short=8 HEAD)"
-          # ios/ 目录存在时 EAS 忽略 app.config.ts 的 buildNumber（日志原文：ios directory was detected），
-          # 会沿用原生 Info.plist 里写死的 33 → ASC 判「build number already used」。构建前直接改 plist。
-          for PLIST in ios/BeginOne/Info.plist ios/ExpoWidgetsTarget/Info.plist; do
+          if [ -n "${AI_KEY:-}" ]; then export EXPO_PUBLIC_AI_KEY="$AI_KEY"; echo "[build] AI key injected"; fi
+          export EXPO_PUBLIC_AI_PROXY="${EXPO_PUBLIC_AI_PROXY:-https://breakdown.ifluxly.com/breakdown}"
+          echo "[build] build=$IOS_BUILD_NUMBER target=$IOS_APP_TARGET team=$EXPO_APPLE_TEAM_ID"
+
+          npx expo prebuild -p ios --clean --no-install > prebuild-log.txt 2>&1 || { tail -60 prebuild-log.txt; exit 1; }
+          tail -8 prebuild-log.txt
+
+          VERSION=$(node -p "require('./package.json').version" 2>/dev/null || echo "1.15.0")
+          [ -d "ios/$IOS_APP_TARGET" ] || { echo "[build] FATAL: ios/$IOS_APP_TARGET missing"; ls ios || true; exit 1; }
+          for PLIST in "ios/$IOS_APP_TARGET/Info.plist" ios/ExpoWidgetsTarget/Info.plist; do
             [ -f "$PLIST" ] || continue
             /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $IOS_BUILD_NUMBER" "$PLIST" 2>/dev/null \
               || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $IOS_BUILD_NUMBER" "$PLIST"
-            echo "[build] $PLIST CFBundleVersion=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST" 2>/dev/null || true
+            echo "[build] $PLIST -> $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
           done
-          rc_eas=0
-          npx --yes "$EAS_CLI_PKG" build --platform ios --profile production --local \
-            --non-interactive --output ./build/app.ipa > eas-build-log.txt 2>&1 || rc_eas=$?
-          tail -30 eas-build-log.txt
-          exit "$rc_eas"
 
-      - name: Submit to TestFlight (eas submit, altool fallback)
+          ( cd ios && pod install ) > pod-log.txt 2>&1 || { tail -60 pod-log.txt; exit 1; }
+          tail -5 pod-log.txt
+
+          security create-keychain -p "" build.keychain
+          security set-keychain-settings -lut 21600 build.keychain
+          security unlock-keychain -p "" build.keychain
+          security import build-credentials/dist.p12 -k build.keychain -P "$CI_P12_PASS" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" build.keychain > /dev/null
+          security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning build.keychain
+
+          xcodebuild -workspace "ios/$IOS_APP_TARGET.xcworkspace" -scheme "$IOS_APP_TARGET" \
+            -configuration Release -destination "generic/platform=iOS" \
+            -archivePath build/app.xcarchive archive \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$EXPO_ASC_API_KEY_PATH" \
+            -authenticationKeyID "$EXPO_ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$EXPO_ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$EXPO_APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            > archive-log.txt 2>&1 || { tail -80 archive-log.txt; exit 1; }
+          tail -10 archive-log.txt
+
+          cat > ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>$EXPO_APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>stripSwiftSymbols</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          mkdir -p build/export
+          xcodebuild -exportArchive -archivePath build/app.xcarchive -exportPath build/export \
+            -exportOptionsPlist ExportOptions.plist -allowProvisioningUpdates \
+            -authenticationKeyPath "$EXPO_ASC_API_KEY_PATH" \
+            -authenticationKeyID "$EXPO_ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$EXPO_ASC_ISSUER_ID" \
+            > export-log.txt 2>&1 || { tail -80 export-log.txt; exit 1; }
+          tail -10 export-log.txt
+          cp build/export/*.ipa build/app.ipa
+          ls -la build/app.ipa
+
+      - name: Upload to TestFlight (altool + ASC API key)
         run: |
-          set -uo pipefail
+          set -euo pipefail
           set -a; . ./.ci-env.sh; set +a
-          python3 scripts/ci/patch_eas_submit.py
-          # 硬超时保护：eas submit 卡死时 25 分钟强杀，降级 altool（历史上传挂起 >=80 分钟的根因）
-          npx --yes "$EAS_CLI_PKG" submit --platform ios --path ./build/app.ipa --non-interactive \
-            > submit-log.txt 2>&1 &
-          SUB_PID=$!
-          ( sleep 1500 && kill -9 "$SUB_PID" 2>/dev/null ) &
-          WATCH=$!
-          wait "$SUB_PID"; rc_sub=$?
-          kill "$WATCH" 2>/dev/null || true
-          cat submit-log.txt
-          if [ "$rc_sub" -ne 0 ]; then
-            echo "[submit] eas submit failed rc=$rc_sub; falling back to altool"
-            mkdir -p "$HOME/private_keys"
-            cp "$EXPO_ASC_API_KEY_PATH" "$HOME/private_keys/AuthKey_$EXPO_ASC_KEY_ID.p8"
-            xcrun altool --upload-app --type ios --file ./build/app.ipa \
-              --apiKey "$EXPO_ASC_KEY_ID" --apiIssuer "$EXPO_ASC_ISSUER_ID" > altool-log.txt 2>&1 || rc_sub=$?
-            tail -40 altool-log.txt
-          fi
-          exit "$rc_sub"
+          mkdir -p "$HOME/private_keys"
+          cp "$EXPO_ASC_API_KEY_PATH" "$HOME/private_keys/AuthKey_$EXPO_ASC_KEY_ID.p8"
+          xcrun altool --upload-app --type ios --file build/app.ipa \
+            --apiKey "$EXPO_ASC_KEY_ID" --apiIssuer "$EXPO_ASC_ISSUER_ID" > altool-log.txt 2>&1
+          tail -30 altool-log.txt
 
       # 盯 Apple 处理结果：VALID = TestFlight 可见；FAILED/INVALID = Apple 拒绝（见 ASC 邮件）
       - name: Watch Apple processing until TestFlight-visible
@@ -170,7 +203,8 @@ jobs:
           name: ci-logs-${{ github.run_id }}
           if-no-files-found: ignore
           path: |
-            eas-build-log.txt
-            submit-log.txt
+            prebuild-log.txt
+            pod-log.txt
+            archive-log.txt
+            export-log.txt
             altool-log.txt
-            .ci-env.sh
