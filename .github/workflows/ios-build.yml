@@ -115,10 +115,12 @@ jobs:
           export EXPO_PUBLIC_GIT_COMMIT="$(git rev-parse HEAD)"
           if [ -n "${AI_KEY:-}" ]; then export EXPO_PUBLIC_AI_KEY="$AI_KEY"; echo "[build] AI key injected"; fi
           export EXPO_PUBLIC_AI_PROXY="${EXPO_PUBLIC_AI_PROXY:-https://breakdown.ifluxly.com/breakdown}"
-          echo "[build] build=$IOS_BUILD_NUMBER target=$IOS_APP_TARGET team=$EXPO_APPLE_TEAM_ID"
+          APP_BID=$(python3 -c "import json;print(json.load(open('config/app-identity.json'))['bundleId'])")
+          WIDGET_BID=$(python3 -c "import json;print(json.load(open('config/app-identity.json'))['widgetBundleId'])")
+          echo "[build] build=$IOS_BUILD_NUMBER target=$IOS_APP_TARGET team=$EXPO_APPLE_TEAM_ID app=$APP_BID widget=$WIDGET_BID"
 
           npx expo prebuild -p ios --clean --no-install > prebuild-log.txt 2>&1 || { tail -60 prebuild-log.txt; exit 1; }
-          tail -8 prebuild-log.txt
+          tail -6 prebuild-log.txt
 
           VERSION=$(node -p "require('./package.json').version" 2>/dev/null || echo "1.15.0")
           [ -d "ios/$IOS_APP_TARGET" ] || { echo "[build] FATAL: ios/$IOS_APP_TARGET missing"; ls ios || true; exit 1; }
@@ -131,8 +133,9 @@ jobs:
           done
 
           ( cd ios && pod install ) > pod-log.txt 2>&1 || { tail -60 pod-log.txt; exit 1; }
-          tail -5 pod-log.txt
+          tail -4 pod-log.txt
 
+          # 分发证书入 keychain
           security create-keychain -p "" build.keychain
           security set-keychain-settings -lut 21600 build.keychain
           security unlock-keychain -p "" build.keychain
@@ -141,6 +144,11 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" build.keychain > /dev/null
           security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '"')
           security find-identity -v -p codesigning build.keychain
+
+          # bootstrap 生成的两个 App Store profile 必须落地，手动导出时会按名字查找
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp build-credentials/*.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/"
+          ls -1 "$HOME/Library/MobileDevice/Provisioning Profiles"
 
           xcodebuild -workspace "ios/$IOS_APP_TARGET.xcworkspace" -scheme "$IOS_APP_TARGET" \
             -configuration Release -destination "generic/platform=iOS" \
@@ -151,8 +159,10 @@ jobs:
             -authenticationKeyIssuerID "$EXPO_ASC_ISSUER_ID" \
             DEVELOPMENT_TEAM="$EXPO_APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic \
             > archive-log.txt 2>&1 || { tail -80 archive-log.txt; exit 1; }
-          tail -10 archive-log.txt
+          grep -E "ARCHIVE (SUCCEEDED|FAILED)" archive-log.txt || tail -20 archive-log.txt
 
+          # 导出必须 manual：ASC API key 没有 Cloud signing 权限（上一轮 export 报
+          # "Cloud signing permission error / No profiles for ... were found"）
           cat > ExportOptions.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -160,21 +170,24 @@ jobs:
           <dict>
             <key>method</key><string>app-store-connect</string>
             <key>teamID</key><string>$EXPO_APPLE_TEAM_ID</string>
-            <key>signingStyle</key><string>automatic</string>
+            <key>signingStyle</key><string>manual</string>
             <key>uploadSymbols</key><true/>
             <key>stripSwiftSymbols</key><true/>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>$APP_BID</key><string>$IOS_PROFILE_PREFIX $APP_BID</string>
+              <key>$WIDGET_BID</key><string>$IOS_PROFILE_PREFIX $WIDGET_BID</string>
+            </dict>
           </dict>
           </plist>
           PLIST
+          cat ExportOptions.plist
 
           mkdir -p build/export
           xcodebuild -exportArchive -archivePath build/app.xcarchive -exportPath build/export \
-            -exportOptionsPlist ExportOptions.plist -allowProvisioningUpdates \
-            -authenticationKeyPath "$EXPO_ASC_API_KEY_PATH" \
-            -authenticationKeyID "$EXPO_ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$EXPO_ASC_ISSUER_ID" \
+            -exportOptionsPlist ExportOptions.plist \
             > export-log.txt 2>&1 || { tail -80 export-log.txt; exit 1; }
-          tail -10 export-log.txt
+          tail -6 export-log.txt
           cp build/export/*.ipa build/app.ipa
           ls -la build/app.ipa
 
